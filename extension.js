@@ -76,6 +76,8 @@ const QuickShareToggle = GObject.registerClass(
       this._daemonProc = null;
       this._currentProgress = 0;
       this._hostName = GLib.get_host_name();
+      this._destroyed = false;
+      this._cancellable = new Gio.Cancellable();
 
       this.menu.setHeader("send-to-symbolic", _("Quick Share"), this._hostName);
 
@@ -92,7 +94,7 @@ const QuickShareToggle = GObject.registerClass(
       this._statusSection.addMenuItem(this._statusItem);
 
       this._progressBox = new St.BoxLayout({
-        vertical: true,
+        orientation: Clutter.Orientation.VERTICAL,
         style_class: "quick-share-progress-container",
         x_expand: true,
       });
@@ -125,9 +127,13 @@ const QuickShareToggle = GObject.registerClass(
       this._barBg.add_child(this._barFill);
       this._progressBox.add_child(this._barBg);
 
-      this._allocId = this._barBg.connect("notify::allocation", () => {
-        this._updateFillBar(this._currentProgress);
-      });
+      this._barBg.connectObject(
+        "notify::allocation",
+        () => {
+          this._updateFillBar(this._currentProgress);
+        },
+        this,
+      );
 
       this._detailsLabel = new St.Label({
         text: "",
@@ -145,24 +151,32 @@ const QuickShareToggle = GObject.registerClass(
 
       this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-      const openDownloadsItem = new PopupMenu.PopupMenuItem(
+      this._openDownloadsItem = new PopupMenu.PopupMenuItem(
         _("Open Received Files"),
       );
-      openDownloadsItem.connect("activate", () => {
-        try {
-          Gio.AppInfo.launch_default_for_uri(
-            GLib.filename_to_uri(DOWNLOADS_PATH, null),
-            null,
-          );
-        } catch (e) {
-          console.error(`QuickShare: Failed to open Downloads: ${e.message}`);
-        }
-      });
-      this.menu.addMenuItem(openDownloadsItem);
+      this._openDownloadsItem.connectObject(
+        "activate",
+        () => {
+          try {
+            Gio.AppInfo.launch_default_for_uri(
+              GLib.filename_to_uri(DOWNLOADS_PATH, null),
+              null,
+            );
+          } catch (e) {
+            console.error(`QuickShare: Failed to open Downloads: ${e.message}`);
+          }
+        },
+        this,
+      );
+      this.menu.addMenuItem(this._openDownloadsItem);
 
-      this.connect("clicked", () => {
-        this._toggleService();
-      });
+      this.connectObject(
+        "clicked",
+        () => {
+          this._toggleService();
+        },
+        this,
+      );
 
       this._setupFileMonitor();
 
@@ -189,13 +203,14 @@ const QuickShareToggle = GObject.registerClass(
           Gio.FileMonitorFlags.NONE,
           null,
         );
-        this._dirMonitorId = this._dirMonitor.connect(
+        this._dirMonitor.connectObject(
           "changed",
           (mon, file, otherFile, eventType) => {
             if (file.get_basename() === "quickshare.json") {
               this._syncState();
             }
           },
+          this,
         );
       } catch (e) {
         console.error(
@@ -211,6 +226,7 @@ const QuickShareToggle = GObject.registerClass(
       } else {
         this.subtitle = _("Stopping...");
         await this._stopDaemon();
+        if (this._destroyed) return;
         await this._syncState();
       }
     }
@@ -222,12 +238,14 @@ const QuickShareToggle = GObject.registerClass(
           flags: Gio.SubprocessFlags.NONE,
         });
         this._daemonProc.init(null);
-        this._daemonProc.wait_async(null, (proc, res) => {
+        this._daemonProc.wait_async(this._cancellable, (proc, res) => {
           try {
             proc.wait_finish(res);
           } catch (e) {}
           this._daemonProc = null;
-          this._syncState();
+          if (!this._destroyed) {
+            this._syncState();
+          }
         });
       } catch (e) {
         console.error(`QuickShare: Error launching daemon: ${e.message}`);
@@ -285,7 +303,9 @@ const QuickShareToggle = GObject.registerClass(
 
     async _syncState() {
       const data = await this._readStatusFile();
+      if (this._destroyed) return;
       const isRunning = await this._isDaemonRunning(data);
+      if (this._destroyed) return;
 
       this.checked = isRunning;
       this._indicator.updateVisible(isRunning);
@@ -327,15 +347,22 @@ const QuickShareToggle = GObject.registerClass(
     }
 
     destroy() {
-      if (this._allocId && this._barBg) {
-        this._barBg.disconnect(this._allocId);
-        this._allocId = null;
+      this._destroyed = true;
+      if (this._cancellable) {
+        this._cancellable.cancel();
+        this._cancellable = null;
+      }
+      this.disconnectObject(this);
+      if (this._barBg) {
+        this._barBg.disconnectObject(this);
+      }
+      if (this._openDownloadsItem) {
+        this._openDownloadsItem.disconnectObject(this);
+        this._openDownloadsItem.destroy();
+        this._openDownloadsItem = null;
       }
       if (this._dirMonitor) {
-        if (this._dirMonitorId) {
-          this._dirMonitor.disconnect(this._dirMonitorId);
-          this._dirMonitorId = null;
-        }
+        this._dirMonitor.disconnectObject(this);
         this._dirMonitor.cancel();
         this._dirMonitor = null;
       }

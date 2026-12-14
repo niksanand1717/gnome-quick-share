@@ -1,16 +1,42 @@
 #[macro_use]
 extern crate log;
 
+use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use rqs_lib::channel::{ChannelAction, ChannelDirection, ChannelMessage};
-use rqs_lib::State;
-use rqs_lib::RQS;
+use rqs_lib::{State, Visibility, RQS};
 use tokio::sync::broadcast;
+
+const DEFAULT_PORT: u32 = 12345;
+static HOSTNAME_OVERRIDE: OnceLock<Option<CString>> = OnceLock::new();
+
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn uname(buf: *mut libc::utsname) -> libc::c_int {
+    type UnameFn = unsafe extern "C" fn(*mut libc::utsname) -> libc::c_int;
+    let real_uname: UnameFn = std::mem::transmute(libc::dlsym(
+        libc::RTLD_NEXT,
+        c"uname".as_ptr(),
+    ));
+    let ret = real_uname(buf);
+    if ret == 0 && !buf.is_null() {
+        if let Some(Some(host)) = HOSTNAME_OVERRIDE.get() {
+            let bytes = host.as_bytes_with_nul();
+            let dst = &mut (*buf).nodename;
+            let len = bytes.len().min(dst.len());
+            for (d, &b) in dst.iter_mut().zip(bytes[..len].iter()) {
+                *d = b as libc::c_char;
+            }
+            dst[len - 1] = 0;
+        }
+    }
+    ret
+}
 
 #[derive(Clone, Default, serde::Serialize)]
 struct TransferInfo {
@@ -59,8 +85,28 @@ async fn main() -> Result<(), anyhow::Error> {
     }
     tracing_subscriber::fmt::init();
 
-    info!("Starting Quick Share Core Service (rqs_lib)...");
-    let mut rqs = RQS::default();
+    let _ = HOSTNAME_OVERRIDE.set(
+        std::env::var("QUICKSHARE_HOSTNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| CString::new(s).ok()),
+    );
+
+    let port = std::env::var("QUICKSHARE_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&p| p > 0 && p <= u16::MAX as u32)
+        .unwrap_or(DEFAULT_PORT);
+
+    let download_dir = std::env::var("QUICKSHARE_DOWNLOAD_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    info!("Starting Quick Share Core Service (rqs_lib) on port {port}...");
+    let mut rqs = RQS::new(Visibility::Visible, Some(port), download_dir);
     let (_send_tx, _ble) = rqs.run().await?;
 
     let discovery_channel = broadcast::channel(10);

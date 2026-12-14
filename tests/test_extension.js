@@ -35,9 +35,10 @@ test('metadata.json schema and compatibility', () => {
     assert.equal(meta.uuid, 'quickshare@niksanand1717.github.com');
     assert.equal(meta.name, 'Quick Share');
     assert.ok(Array.isArray(meta['shell-version']), 'shell-version must be an array');
-    assert.ok(meta['shell-version'].includes('45'), 'must support GNOME 45');
-    assert.ok(meta['shell-version'].includes('46'), 'must support GNOME 46');
-    assert.ok(meta['shell-version'].includes('47'), 'must support GNOME 47');
+    assert.ok(meta['shell-version'].includes('48'), 'must support GNOME 48');
+    assert.ok(meta['shell-version'].includes('49'), 'must support GNOME 49');
+    assert.ok(meta['shell-version'].includes('50'), 'must support GNOME 50');
+    assert.ok(meta['shell-version'].includes('51'), 'must support GNOME 51');
 });
 
 test('quickshare.json schema and contract validation', () => {

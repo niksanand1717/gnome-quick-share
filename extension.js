@@ -63,7 +63,7 @@ async function isPidAlive(pid) {
 
 const QuickShareToggle = GObject.registerClass(
   class QuickShareToggle extends QuickMenuToggle {
-    _init(indicator, extensionPath) {
+    _init(indicator, extensionPath, settings) {
       super._init({
         title: _("Quick Share"),
         subtitle: _("Checking..."),
@@ -72,12 +72,21 @@ const QuickShareToggle = GObject.registerClass(
       });
 
       this._indicator = indicator;
+      this._settings = settings;
       this._daemonPath = findDaemonBinary(extensionPath);
       this._daemonProc = null;
+      this._daemonExitPromise = null;
       this._currentProgress = 0;
-      this._hostName = GLib.get_host_name();
+      this._destroyed = false;
+      this._cancellable = new Gio.Cancellable();
 
-      this.menu.setHeader("send-to-symbolic", _("Quick Share"), this._hostName);
+      this.menu.setHeader("send-to-symbolic", _("Quick Share"), this._getHostName());
+
+      this._settings.connectObject(
+        "changed",
+        () => this._onSettingsChanged(),
+        this,
+      );
 
       this._statusSection = new PopupMenu.PopupMenuSection();
       this.menu.addMenuItem(this._statusSection);
@@ -92,7 +101,7 @@ const QuickShareToggle = GObject.registerClass(
       this._statusSection.addMenuItem(this._statusItem);
 
       this._progressBox = new St.BoxLayout({
-        vertical: true,
+        orientation: Clutter.Orientation.VERTICAL,
         style_class: "quick-share-progress-container",
         x_expand: true,
       });
@@ -125,9 +134,13 @@ const QuickShareToggle = GObject.registerClass(
       this._barBg.add_child(this._barFill);
       this._progressBox.add_child(this._barBg);
 
-      this._allocId = this._barBg.connect("notify::allocation", () => {
-        this._updateFillBar(this._currentProgress);
-      });
+      this._barBg.connectObject(
+        "notify::allocation",
+        () => {
+          this._updateFillBar(this._currentProgress);
+        },
+        this,
+      );
 
       this._detailsLabel = new St.Label({
         text: "",
@@ -145,24 +158,32 @@ const QuickShareToggle = GObject.registerClass(
 
       this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-      const openDownloadsItem = new PopupMenu.PopupMenuItem(
+      this._openDownloadsItem = new PopupMenu.PopupMenuItem(
         _("Open Received Files"),
       );
-      openDownloadsItem.connect("activate", () => {
-        try {
-          Gio.AppInfo.launch_default_for_uri(
-            GLib.filename_to_uri(DOWNLOADS_PATH, null),
-            null,
-          );
-        } catch (e) {
-          console.error(`QuickShare: Failed to open Downloads: ${e.message}`);
-        }
-      });
-      this.menu.addMenuItem(openDownloadsItem);
+      this._openDownloadsItem.connectObject(
+        "activate",
+        () => {
+          try {
+            Gio.AppInfo.launch_default_for_uri(
+              GLib.filename_to_uri(this._getDownloadsPath(), null),
+              null,
+            );
+          } catch (e) {
+            console.error(`QuickShare: Failed to open Downloads: ${e.message}`);
+          }
+        },
+        this,
+      );
+      this.menu.addMenuItem(this._openDownloadsItem);
 
-      this.connect("clicked", () => {
-        this._toggleService();
-      });
+      this.connectObject(
+        "clicked",
+        () => {
+          this._toggleService();
+        },
+        this,
+      );
 
       this._setupFileMonitor();
 
@@ -189,19 +210,45 @@ const QuickShareToggle = GObject.registerClass(
           Gio.FileMonitorFlags.NONE,
           null,
         );
-        this._dirMonitorId = this._dirMonitor.connect(
+        this._dirMonitor.connectObject(
           "changed",
           (mon, file, otherFile, eventType) => {
             if (file.get_basename() === "quickshare.json") {
               this._syncState();
             }
           },
+          this,
         );
       } catch (e) {
         console.error(
           `QuickShare: Failed to setup directory monitor: ${e.message}`,
         );
       }
+    }
+
+    _getHostName() {
+      const custom = this._settings?.get_string("hostname").trim();
+      return custom || GLib.get_host_name();
+    }
+
+    _getDownloadsPath() {
+      const custom = this._settings?.get_string("download-folder").trim();
+      return custom || DOWNLOADS_PATH;
+    }
+
+    async _onSettingsChanged() {
+      this.menu.setHeader("send-to-symbolic", _("Quick Share"), this._getHostName());
+      const data = await this._readStatusFile();
+      if (this._destroyed) return;
+      const wasRunning = await this._isDaemonRunning(data);
+      if (this._destroyed) return;
+      if (wasRunning) {
+        this.subtitle = _("Restarting...");
+        await this._stopDaemon();
+        if (this._destroyed) return;
+        this._launchDaemon();
+      }
+      await this._syncState();
     }
 
     async _toggleService() {
@@ -211,23 +258,48 @@ const QuickShareToggle = GObject.registerClass(
       } else {
         this.subtitle = _("Stopping...");
         await this._stopDaemon();
+        if (this._destroyed) return;
         await this._syncState();
       }
     }
 
     _launchDaemon() {
       try {
-        this._daemonProc = new Gio.Subprocess({
-          argv: [this._daemonPath],
-          flags: Gio.SubprocessFlags.NONE,
-        });
-        this._daemonProc.init(null);
-        this._daemonProc.wait_async(null, (proc, res) => {
-          try {
-            proc.wait_finish(res);
-          } catch (e) {}
-          this._daemonProc = null;
-          this._syncState();
+        const launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE);
+        launcher.setenv(
+          "QUICKSHARE_PORT",
+          `${this._settings.get_int("port")}`,
+          true,
+        );
+        const host = this._settings.get_string("hostname").trim();
+        if (host) {
+          launcher.setenv("QUICKSHARE_HOSTNAME", host, true);
+        } else {
+          launcher.unsetenv("QUICKSHARE_HOSTNAME");
+        }
+        const downloadDir = this._settings.get_string("download-folder").trim();
+        if (downloadDir) {
+          launcher.setenv("QUICKSHARE_DOWNLOAD_DIR", downloadDir, true);
+        } else {
+          launcher.unsetenv("QUICKSHARE_DOWNLOAD_DIR");
+        }
+
+        const proc = launcher.spawnv([this._daemonPath]);
+        this._daemonProc = proc;
+        this._daemonExitPromise = new Promise((resolve) => {
+          proc.wait_async(this._cancellable, (p, res) => {
+            try {
+              p.wait_finish(res);
+            } catch (e) {}
+            if (this._daemonProc === proc) {
+              this._daemonProc = null;
+              this._daemonExitPromise = null;
+            }
+            resolve();
+            if (!this._destroyed) {
+              this._syncState();
+            }
+          });
         });
       } catch (e) {
         console.error(`QuickShare: Error launching daemon: ${e.message}`);
@@ -238,8 +310,12 @@ const QuickShareToggle = GObject.registerClass(
     async _stopDaemon() {
       try {
         if (this._daemonProc) {
+          const exitPromise = this._daemonExitPromise;
           this._daemonProc.send_signal(15);
           this._daemonProc = null;
+          if (exitPromise) {
+            await exitPromise;
+          }
         } else {
           const data = await this._readStatusFile();
           if (data && data.pid && (await isPidAlive(data.pid))) {
@@ -285,7 +361,9 @@ const QuickShareToggle = GObject.registerClass(
 
     async _syncState() {
       const data = await this._readStatusFile();
+      if (this._destroyed) return;
       const isRunning = await this._isDaemonRunning(data);
+      if (this._destroyed) return;
 
       this.checked = isRunning;
       this._indicator.updateVisible(isRunning);
@@ -316,7 +394,8 @@ const QuickShareToggle = GObject.registerClass(
         this._statusItem.label.text = _("Ready for transfers (Visible to all)");
         this._fileNameLabel.text = `✓ ${data.last_file}`;
         this._percentLabel.text = "100%";
-        this._detailsLabel.text = _("Saved to Downloads");
+        const folderName = GLib.path_get_basename(this._getDownloadsPath());
+        this._detailsLabel.text = _(`Saved to ${folderName}`);
         this._updateFillBar(100);
         this._progressMenuItem.show();
       } else {
@@ -327,15 +406,26 @@ const QuickShareToggle = GObject.registerClass(
     }
 
     destroy() {
-      if (this._allocId && this._barBg) {
-        this._barBg.disconnect(this._allocId);
-        this._allocId = null;
+      this._destroyed = true;
+      if (this._cancellable) {
+        this._cancellable.cancel();
+        this._cancellable = null;
+      }
+      this.disconnectObject(this);
+      if (this._settings) {
+        this._settings.disconnectObject(this);
+        this._settings = null;
+      }
+      if (this._barBg) {
+        this._barBg.disconnectObject(this);
+      }
+      if (this._openDownloadsItem) {
+        this._openDownloadsItem.disconnectObject(this);
+        this._openDownloadsItem.destroy();
+        this._openDownloadsItem = null;
       }
       if (this._dirMonitor) {
-        if (this._dirMonitorId) {
-          this._dirMonitor.disconnect(this._dirMonitorId);
-          this._dirMonitorId = null;
-        }
+        this._dirMonitor.disconnectObject(this);
         this._dirMonitor.cancel();
         this._dirMonitor = null;
       }
@@ -382,14 +472,14 @@ const QuickShareToggle = GObject.registerClass(
 
 const QuickShareIndicator = GObject.registerClass(
   class QuickShareIndicator extends SystemIndicator {
-    _init(extensionPath) {
+    _init(extensionPath, settings) {
       super._init();
 
       this._icon = this._addIndicator();
       this._icon.icon_name = "send-to-symbolic";
       this._icon.visible = false;
 
-      this.quickToggle = new QuickShareToggle(this, extensionPath);
+      this.quickToggle = new QuickShareToggle(this, extensionPath, settings);
       this.quickSettingsItems.push(this.quickToggle);
     }
 
@@ -415,7 +505,8 @@ const QuickShareIndicator = GObject.registerClass(
 
 export default class QuickShareExtension extends Extension {
   enable() {
-    this._indicator = new QuickShareIndicator(this.path);
+    this._settings = this.getSettings();
+    this._indicator = new QuickShareIndicator(this.path, this._settings);
     Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
   }
 
@@ -424,5 +515,6 @@ export default class QuickShareExtension extends Extension {
       this._indicator.destroy();
       this._indicator = null;
     }
+    this._settings = null;
   }
 }

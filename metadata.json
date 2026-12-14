@@ -9,5 +9,6 @@
     "51"
   ],
   "url": "https://github.com/niksanand1717/gnome-quick-share",
+  "settings-schema": "org.gnome.shell.extensions.quickshare",
   "version": 1
 }

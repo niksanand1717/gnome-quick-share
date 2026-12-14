@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.quickshare" path="/org/gnome/shell/extensions/quickshare/">
+    <key name="port" type="i">
+      <range min="1" max="65535"/>
+      <default>12345</default>
+      <summary>TCP listening port</summary>
+      <description>TCP port the Quick Share daemon listens on for incoming transfers.</description>
+    </key>
+    <key name="hostname" type="s">
+      <default>""</default>
+      <summary>Advertised device name</summary>
+      <description>Device name broadcast over Quick Share. Leave empty to use the system hostname.</description>
+    </key>
+    <key name="download-folder" type="s">
+      <default>""</default>
+      <summary>Received files folder</summary>
+      <description>Directory where received files are saved. Leave empty to use the default Downloads folder.</description>
+    </key>
+  </schema>
+</schemalist>

@@ -1,3 +1,5 @@
 *.zip
 .DS_Store
 *.log
+result
+schemas/gschemas.compiled

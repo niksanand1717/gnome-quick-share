@@ -1,0 +1,18 @@
+[package]
+name = "quickshare-daemon"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "quickshare-daemon"
+path = "main.rs"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+log = "0.4"
+rqs_lib = { git = "https://github.com/martichou/rquickshare" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+tracing-subscriber = "0.3"
